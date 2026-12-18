@@ -1,0 +1,492 @@
+\documentclass[12pt,onecolumn,draftclsnofoot]{IEEEtran}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{times,graphicx,amsmath,booktabs,cite,url}
+\usepackage[ruled,linesnumbered]{algorithm2e}
+\usepackage{array} % column types for table layout only
+\usepackage[section]{placeins} % figures and tables never leave their own section
+
+% Let figures and tables sit at the top or bottom of a page so that text fills
+% the rest of the page (no half-empty pages, no float-only pages).
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.06}
+\renewcommand{\floatpagefraction}{0.92}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+
+% Compact, uniform spacing around figures, tables and captions
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{10pt plus 2pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\abovecaptionskip}{4pt}
+\setlength{\belowcaptionskip}{4pt}
+
+% Table helper columns: left-aligned and centred paragraph cells
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+\begin{document}
+
+\title{SecurePatch: Context-Aware Repair of Python Security Vulnerabilities with Local LLMs and SAST Validation}
+
+\author{Group XX: Muskan Patni (Roll No.), Name2 (Roll No.), Name3 (Roll No.), Naveen Singh/Kiran Khatter\\
+School of Engineering \& Technology, BML Munjal University}
+
+\maketitle
+
+% =====================================================================
+\begin{abstract}
+Static application security testing (SAST) tools report many vulnerabilities in Python projects, but developers still have to fix each finding by hand, and code written with the help of large language models (LLMs) often adds new weaknesses. Recent LLM-based repair studies mostly use large cloud models, evaluate single functions in isolation, and accept a patch when it compiles or matches a reference fix, without checking whether the vulnerability is really gone and the program still works. This paper presents SecurePatch, an open-source pipeline that repairs SAST findings with small local LLMs. SecurePatch detects issues with Bandit and Semgrep, builds repository context from a source graph, related tests and retrieval-augmented generation (RAG), generates a patch for the vulnerable function, filters it through guardrails, and accepts it only after a function-scoped security re-scan and the regression tests both pass. We evaluate eleven configurations on a synthetic benchmark and the external OWASP PyGoat project with three seeds each (330 runs), against a rule-based fixer and a plain LLM baseline. On PyGoat, SecurePatch with Llama~3.1~8B verified $86.7 \pm 5.8\%$ of findings, against $73.3 \pm 5.8\%$ for the plain LLM and $40.0\%$ for the rule-based fixer, although with ten findings per dataset the gap between the LLM variants is not statistically significant. Without the security re-scan, 10--17\% of insecure patches would have been accepted, and a second SAST tool and two LLM judges confirmed the automatic verdicts. Small local models can therefore produce trustworthy fixes when generation is paired with strict validation.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Automated program repair, large language models, retrieval-augmented generation, software security, static application security testing, vulnerability repair
+\end{IEEEkeywords}
+
+\noindent\textbf{Overleaf Project Link:} \url{https://www.overleaf.com/project/XXXXXXXXXXXXXXXX}
+
+% =====================================================================
+\section{Introduction}
+Software security has become a daily concern for every development team. Python is now one of the most widely used languages for web services, data pipelines and automation scripts, and it is easy to introduce weaknesses such as command injection, unsafe deserialisation or SQL injection in it. At the same time, more and more code is written with the help of AI assistants. Pearce et al.\ found that about 40\% of the programs produced by GitHub Copilot in security-relevant scenarios contained a vulnerability \cite{pearce2022asleep}, and a user study by Perry et al.\ showed that developers who used an AI assistant wrote less secure code while feeling more confident about it \cite{perry2023users}. Finding and fixing vulnerabilities quickly is therefore more important than ever.
+
+Static application security testing (SAST) tools such as Bandit \cite{bandit} and Semgrep \cite{semgrep} are cheap to run and fit easily into continuous integration, but they only report problems. A developer still has to read each finding, understand the surrounding code, write a fix, and convince themselves that the fix neither breaks existing behaviour nor leaves the weakness in place. On a real project with dozens of findings this is slow, and the work is often postponed. Many teams also run SAST in their build pipeline only as an advisory step, because a long list of unresolved warnings would otherwise block every release. As a result, known weaknesses can stay in production code for months, even though the tool that found them already points to the exact line. Automated program repair (APR) aims to remove this burden \cite{legoues2019apr, monperrus2018bibliography}, and large language models (LLMs) have recently made it far more capable \cite{xia2023apr, jiang2023impact}.
+
+Existing approaches still leave important gaps. Classical APR tools such as GenProg \cite{legoues2012genprog} need a failing test that exposes the bug, which security findings usually do not have. Learned vulnerability-repair models such as VRepair \cite{chen2023vrepair} and VulRepair \cite{fu2022vulrepair} are trained on C/C++ fixes and are judged by exact match with a reference patch, not by whether the vulnerability is gone. LLM studies \cite{pearce2023zeroshot, wu2023effective} mostly rely on large cloud models, which cannot be used when source code must stay on the developer's machine, and they rarely give the model information about the rest of the repository. Finally, few systems check a generated patch with more than one independent signal, so an insecure or broken patch can easily be accepted. A patch that looks plausible but still contains the weakness is arguably worse than no patch, because it gives the developer a false sense of safety.
+
+This paper addresses these gaps with SecurePatch, a repair pipeline that runs entirely on a laptop with small open-weight models. We study two research questions:
+\begin{itemize}
+\item \textbf{RQ1:} Does context-aware generation (repository context and RAG) increase the rate of verified security fixes compared with a plain LLM prompt and a rule-based fixer?
+\item \textbf{RQ2:} How much does multi-stage validation (guardrails, security re-scan and regression tests) contribute to accepting only trustworthy patches, and do independent checks agree with its verdicts?
+\end{itemize}
+
+The main contributions of this work are:
+\begin{itemize}
+\item An open-source, locally deployable repair pipeline that combines Bandit and Semgrep detection, a source graph, related tests, RAG and a model fallback chain with pre- and post-apply guardrails and a three-part acceptance test.
+\item A controlled evaluation of 330 runs over eleven configurations, two datasets (including the external OWASP PyGoat project) and three seeds, reported as mean $\pm$ standard deviation against two baselines, with a paired significance test.
+\item Ablation studies on RAG, the number of retrieved chunks, the model fallback chain and the security re-scan, together with an error analysis of every failed run.
+\item An independent check of the automatic verdicts with a second SAST tool and two LLM judges, including their agreement with each other.
+\end{itemize}
+
+The rest of the paper is organised as follows: Section~II reviews related work, Section~III defines the problem, Section~IV describes the method, Section~V gives the experimental setup, Section~VI presents the results, Section~VII discusses them, and Section~VIII concludes.
+
+% =====================================================================
+\section{Related Work}
+
+\subsection{Classical and Learned Program Repair}
+Automated program repair has been studied for more than a decade \cite{monperrus2018bibliography, legoues2019apr}. GenProg \cite{legoues2012genprog} searches for edits to the abstract syntax tree with genetic programming and uses the test suite as the correctness oracle. This works well for functional bugs with a failing test, but security findings from SAST tools rarely come with such a test, and test-based search is known to produce patches that pass the tests without fixing the root cause. Getafix \cite{bader2019getafix} learns fix patterns from past human fixes and applies them to new static-analysis warnings at Facebook, which shows the value of connecting repair to static analysis, but it can only reproduce fix shapes that it has seen before. Neural approaches treat repair as translation: SequenceR \cite{chen2021sequencer} learns a sequence-to-sequence model on one-line Java bugs, and VRepair \cite{chen2023vrepair} transfers this idea to C vulnerabilities by first training on general bug fixes. VulRepair \cite{fu2022vulrepair} uses a pre-trained T5 model and reaches a 44\% perfect prediction rate on 8,482 C/C++ vulnerability fixes. These models are judged by exact match with the developer's patch, which says little about whether a different but correct fix would remove the vulnerability.
+
+\subsection{LLM-Based Vulnerability Repair}
+Large pre-trained models changed the field. Xia et al.\ \cite{xia2023apr} and Jiang et al.\ \cite{jiang2023impact} showed that code language models outperform earlier APR tools on standard benchmarks, especially after fine-tuning, and Joshi et al.\ \cite{joshi2023ring} showed that few-shot prompting with compiler feedback repairs errors in several languages. For security, Pearce et al.\ \cite{pearce2023zeroshot} studied zero-shot repair with OpenAI Codex and other models and found that the models together could repair all of their synthetic and hand-crafted scenarios, but only 58\% of a set of real historical vulnerabilities. Wu et al.\ \cite{wu2023effective} built the VJBench benchmark of Java vulnerabilities and found that even the best model, Codex, fixed only about 20\% of them. Both studies rely mainly on large cloud models and examine single functions without project context. Our work instead uses small open-weight models that run locally \cite{hui2024qwen25coder, dubey2024llama3} and adds repository knowledge through retrieval.
+
+\subsection{Security of AI-Generated Code}
+A related line of work studies the security of code that AI assistants write. Pearce et al.\ \cite{pearce2022asleep} prompted GitHub Copilot with scenarios based on common weakness types and found that about 40\% of the completions were vulnerable, and Perry et al.\ \cite{perry2023users} observed that users with access to an assistant produced less secure solutions than a control group. These studies motivate automatic repair, but they also warn that a model's output cannot be trusted without independent verification. For this reason, SecurePatch treats the LLM only as a proposal generator and never as the final authority on whether a patch is secure. The same observation applies to tests: test-based repair tools can produce patches that satisfy the test suite without fixing the underlying problem \cite{legoues2019apr}, so tests alone are not sufficient evidence of a security fix either.
+
+\subsection{Retrieval and Evaluation with LLMs}
+Retrieval-augmented generation (RAG) gives a model relevant documents at inference time instead of storing all knowledge in its weights \cite{lewis2020rag, gao2023ragsurvey}. Sentence embeddings such as Sentence-BERT \cite{reimers2019sbert} make it cheap to index the files of a repository and retrieve the chunks most similar to a query. RAG is well studied for question answering, but its effect on vulnerability repair, where the needed context is code rather than text, has received little attention. To judge the quality of free-form outputs, recent work uses a strong LLM as a judge; Zheng et al.\ \cite{zheng2023judge} found that such judges agree with human preferences about as often as humans agree with each other, while also documenting position and verbosity biases. We use two independent judges for this reason and report their agreement.
+
+\subsection{Comparison and Research Gap}
+Table~\ref{tab:related} compares the most relevant studies on problem, method, data, metrics, results, limitations and relevance to our work. It can be seen that no single study combines local models, repository context, multi-tool SAST validation and regression testing on Python code. Learned models are evaluated by similarity to a reference fix, and LLM studies are evaluated on isolated functions with cloud models. The gap addressed by SecurePatch is therefore a repair pipeline that uses project context, runs on a developer's machine, and accepts a patch only when independent checks confirm that the vulnerability is gone and the behaviour is preserved.
+
+\begin{table}[!tb]
+\centering
+\caption{Comparison of Key Related Studies}
+\label{tab:related}
+\footnotesize
+\renewcommand{\arraystretch}{1.25}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{L{1.75cm} L{1.75cm} L{2.0cm} L{1.8cm} L{2.35cm} L{2.35cm} L{2.0cm}}
+\toprule
+\textbf{Study} & \textbf{Problem} & \textbf{Method} & \textbf{Data} & \textbf{Key result} & \textbf{Limitation} & \textbf{Relevance} \\
+\midrule
+GenProg \cite{legoues2012genprog} & General bugs in C & Genetic search over AST edits & Real C programs & Repaired real defects using tests & Needs a failing test; can overfit tests & Test-based acceptance \\
+Getafix \cite{bader2019getafix} & Static-analysis warnings & Mined fix patterns & Industrial code & Fixes for analyser warnings & Only known fix shapes & Repair driven by static analysis \\
+VRepair \cite{chen2023vrepair} & C vulnerabilities & Transfer-learned Transformer & Bug and vulnerability fixes & Exact match with reference & Security not re-checked & Learned repair idea \\
+VulRepair \cite{fu2022vulrepair} & C/C++ vulnerabilities & Fine-tuned T5 & 8,482 fixes & 44\% perfect prediction & Exact match only & Learned state of the art \\
+Pearce et al.\ \cite{pearce2023zeroshot} & Vulnerabilities in C and Python & Zero-shot LLM prompts & Synthetic and historical bugs & 100\% synthetic, 58\% historical & Cloud models, no project context & Prompting baseline \\
+Wu et al.\ \cite{wu2023effective} & Java vulnerabilities & LLMs and APR models & VJBench & Best model fixes about 20\% & Single functions & Shows difficulty of real code \\
+Xia et al.\ \cite{xia2023apr} & General bugs & Pre-trained code LLMs & Five APR benchmarks & LLMs beat earlier APR tools & Not security-specific & Motivates LLM repair \\
+Lewis et al.\ \cite{lewis2020rag} & Knowledge-intensive NLP & Retrieval-augmented generation & QA benchmarks & Better factual accuracy & Text, not code & Basis of our RAG step \\
+\midrule
+SecurePatch (ours) & SAST findings in Python & Local LLM, context, RAG, guardrails & Synthetic set and OWASP PyGoat & 86.7\% verified on PyGoat & Ten findings per dataset & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Background and Problem Formulation}
+\textbf{SAST findings.} Bandit \cite{bandit} parses Python code into an abstract syntax tree and reports patterns that are often insecure. Each finding has a rule identifier (for example B608 for SQL built from strings, or B602 for a subprocess call with \texttt{shell=True}), a file, a line number and a severity. Semgrep \cite{semgrep} uses its own pattern rules and acts here as an independent second opinion. Because both tools match patterns, they can miss vulnerabilities that depend on data flow across functions, and they can report patterns that are safe in context; a finding is therefore a strong hint rather than a proof.
+
+\textbf{LLMs and RAG.} An LLM generates code from a text prompt. Small open-weight code models with 7--8 billion parameters \cite{hui2024qwen25coder, dubey2024llama3} can run on a laptop through a local inference server. In RAG \cite{lewis2020rag}, the repository is split into chunks, each chunk is turned into an embedding vector, and the chunks most similar to the query are added to the prompt.
+
+\textbf{Quantisation and fallback.} To run on limited hardware, model weights are stored with 4-bit quantisation, which reduces memory use at a small cost in output quality. A fallback chain is an ordered list of models: when one model fails to return a usable answer, the next one is tried.
+
+\textbf{Problem statement.} The input is a Python repository $R$ with a test suite $T$, and a SAST finding $f=(r, \ell, s)$ with rule $r$, location $\ell$ and severity $s$. Let $\phi$ be the function that contains $\ell$. The output is a replacement function $\phi'$ such that (i) $\phi'$ is a single syntactically valid function with the same name, (ii) it introduces no forbidden constructs, (iii) the scanner no longer reports rule $r$ inside $\phi'$, and (iv) every test in $T$ that passed before still passes. If no such function is found, the system must report the failure instead of returning an unsafe patch.
+
+\textbf{Assumptions and scope.} We assume the finding can be fixed inside one function, that the existing tests describe the intended behaviour, and that the code is Python~3. Fixes that need changes across several files, vulnerabilities that SAST tools cannot detect, false-positive triage, and exploit generation are out of scope. Table~\ref{tab:notation} lists the notation used in the rest of the paper.
+
+\begin{table}[!tb]
+\centering
+\caption{Notation}
+\label{tab:notation}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{L{3.2cm} L{10.0cm}}
+\toprule
+\textbf{Symbol} & \textbf{Meaning} \\
+\midrule
+$R$, $T$ & Repository and its regression test suite \\
+$f=(r,\ell,s)$ & SAST finding with rule $r$, location $\ell$ and severity $s$ \\
+$\phi$, $\phi'$ & Vulnerable function and generated replacement \\
+$g(\phi')$ & 1 if all guardrails pass, otherwise 0 \\
+$v(\phi')$ & 1 if the security re-scan no longer reports $r$ in $\phi'$, otherwise 0, Eq.~(\ref{eq:rescan}) \\
+$\mathcal{B}(R')$, $a(\phi')$, $z(\phi')$ & Bandit findings of the patched repository; first and last line of $\phi'$ \\
+$t(\phi')$ & 1 if the regression tests pass, otherwise 0 \\
+$V(\phi')$ & Verified indicator, Eq.~(\ref{eq:verified}) \\
+$VR_j$ & Verified rate of one configuration for seed $j$, in percent \\
+$N$, $S$ & Number of findings per dataset (10) and number of seeds (3) \\
+$k$ & Number of retrieved RAG chunks \\
+$e(\cdot)$, $\mathrm{sim}(q,c)$ & Embedding function and cosine similarity of query $q$ and chunk $c$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Proposed Methodology}
+
+\subsection{Architecture}
+Fig.~\ref{fig:arch} shows the main components of SecurePatch and how they connect. The system is organised in six layers. The interface layer receives a repository through the web interface or the REST API. The detection layer runs Bandit and Semgrep and produces a list of findings. The context layer collects the callers of the vulnerable function from a source graph, the related tests and imports, and the most similar repository chunks from the RAG index. The generation layer builds the prompt, calls a local model served by Ollama, and checks the answer with guardrails. The validation layer applies the candidate patch in a sandbox and runs the security re-scan and the regression tests, and the output layer returns the verdict, the report and the fixed code. All components run in containers that can be deployed with Docker Compose or Kubernetes, and the backend exports metrics to Prometheus and Grafana.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.9\linewidth]{figures/architecture.pdf}
+\caption{Layered architecture of SecurePatch. Arrows show the data flow from repository import to the verdict; all models run locally through Ollama.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Design Choices}
+Three choices shape the whole pipeline. First, repair works at the level of one function. A function is small enough for a 7--8B model to rewrite in one pass, it can be replaced safely through the syntax tree, and it gives a clear boundary for the security re-scan; whole-file generation by small models often changed unrelated code in early tests. Second, Bandit is the primary detector because it is the standard SAST tool for Python, it reports exact line numbers and stable rule identifiers, and it runs in seconds; Semgrep is used as a second, independent tool rather than as the main detector so that the two sources of evidence stay separate. Third, all validation happens in a sandbox copy of the repository, so a failed or malicious patch can never damage the user's files, and several findings can be validated without interfering with each other.
+
+\subsection{Context Building and Retrieval}
+A small model cannot fix a function well if it does not know how the function is used. SecurePatch therefore builds a source graph of all function definitions and calls in the repository, extracts the callers of the vulnerable function, finds tests that reference it, and records the module imports. In addition, every text file in the repository is split into chunks of 6,400 characters with an overlap of 1,200 characters, and each chunk is embedded with the all-MiniLM-L6-v2 Sentence-BERT model \cite{reimers2019sbert} and stored in ChromaDB. Given the finding and the function as query $q$, the similarity of a chunk $c$ is
+\begin{equation}
+\mathrm{sim}(q,c)=\frac{e(q)\cdot e(c)}{\lVert e(q)\rVert\,\lVert e(c)\rVert},
+\label{eq:cos}
+\end{equation}
+where $e(\cdot)$ is the embedding function. The $k$ chunks with the highest similarity are added to the prompt, up to a limit of 6,000 characters so that the task always fits in the 8,192-token context window. We chose a small embedding model because it runs on a CPU in seconds, and a character limit because a long context crowded out the task description in early tests.
+
+\subsection{Prompt and Generation}
+The prompt states the rule, its explanation and the line, followed by the context, and places the task and the vulnerable function last, where small models pay most attention. The model must return exactly one Python function with the same name, and it may add imports inside the function. Generation uses temperature 0.2, which keeps outputs close to deterministic while still allowing a second attempt to differ, and a fixed seed for reproducibility. In the full system, if the first model (Qwen2.5-Coder 7B) fails to produce a usable function, the request moves along a fallback chain of Llama~3.1~8B, Qwen2.5~1.5B and Phi-3 Mini. We use local open-weight models because source code often cannot be sent to a cloud service, and because they make every experiment repeatable at no cost.
+
+\subsection{Guardrails and Patching}
+Before a patch touches the code, pre-apply guardrails reject outputs that are empty, do not parse, contain more or fewer than one function, change the function name, or introduce dangerous calls (\texttt{eval}, \texttt{exec}, \texttt{os.system}, \texttt{pickle.loads}, \texttt{marshal.loads} or \texttt{subprocess} with \texttt{shell=True}). Accepted patches replace the original function in a sandbox copy of the repository using the syntax tree, so the user's files are never changed during validation. A post-apply guardrail then rejects patches that use names which are not defined in the module, a frequent error of small models.
+
+\subsection{Validation and Verdict}
+Validation combines three independent signals. The security re-scan runs Bandit on the patched file and checks whether rule $r$ is still reported inside the boundaries of $\phi'$. If $\mathcal{B}(R')$ is the set of Bandit findings in the patched repository, and $a(\phi')$ and $z(\phi')$ are the first and last lines of the new function, then
+\begin{equation}
+v(\phi') = \begin{cases} 1 & \text{if no } b \in \mathcal{B}(R') \text{ has } \mathrm{rule}(b)=r \text{ and } a(\phi') \le \mathrm{line}(b) \le z(\phi'),\\ 0 & \text{otherwise.} \end{cases}
+\label{eq:rescan}
+\end{equation}
+Restricting the check to the function avoids counting other, unrelated instances of the same rule elsewhere in the file, which would otherwise make some findings impossible to fix. Semgrep re-scans the same file before and after the patch and records any new finding. Finally, the project's pytest suite runs in the sandbox with a 180-second timeout. With the indicators defined in Table~\ref{tab:notation}, a patch is verified when
+\begin{equation}
+V(\phi') = g(\phi')\cdot v(\phi')\cdot t(\phi'),
+\label{eq:verified}
+\end{equation}
+that is, only when all three checks pass. A security fix that breaks the tests is rejected, and so is a patch that passes the tests but leaves the vulnerability in place.
+
+Algorithm~\ref{alg:repair} gives the overall repair procedure. It locates the vulnerable function, builds the context and the prompt, and then tries the models of the fallback chain in order until one returns a usable function, which is passed to validation; if no model succeeds, the finding is reported as NO\_PATCH instead of being silently skipped. Algorithm~\ref{alg:validate} gives the validation procedure. It applies the checks from the cheapest to the most expensive, so that a patch which fails a guardrail never reaches the slower re-scan and test steps, and it returns the reason for every rejection so that each failed run can be analysed later.
+
+\begin{algorithm}[!tb]
+\caption{Repair of one SAST finding}
+\label{alg:repair}
+\KwIn{Repository $R$ with tests $T$, finding $f=(r,\ell,s)$, ordered model list $M$, retrieval size $k$}
+\KwOut{Verdict with patched function $\phi'$, or a failure reason}
+$\phi \leftarrow$ function of $R$ that contains line $\ell$\;
+$C \leftarrow$ callers, related tests and imports of $\phi$ from the source graph\;
+$D \leftarrow$ top-$k$ chunks of $R$ ranked by Eq.~(\ref{eq:cos}), at most 6,000 characters\;
+$P \leftarrow$ prompt$(f, C, D, \phi)$ with the task and $\phi$ placed last\;
+\ForEach{model $m \in M$}{
+  $\phi' \leftarrow$ generate$(m, P)$ with temperature 0.2 and a fixed seed\;
+  \If{generation failed or $\phi'$ is empty}{\textbf{continue} with the next model\;}
+  \Return \textsc{Validate}$(R, T, f, \phi, \phi')$ \tcp*{Algorithm 2}
+}
+\Return NO\_PATCH (no model produced a usable function)\;
+\end{algorithm}
+
+\begin{algorithm}[!tb]
+\caption{\textsc{Validate}: multi-stage acceptance of a candidate patch}
+\label{alg:validate}
+\KwIn{Repository $R$, tests $T$, finding $f=(r,\ell,s)$, original function $\phi$, candidate $\phi'$}
+\KwOut{VERIFIED, or REJECTED with a reason}
+\If{$\phi'$ does not parse, is not exactly one function, or renames $\phi$}{\Return REJECTED (guardrail)\;}
+\If{$\phi'$ calls eval, exec, os.system, pickle.loads, marshal.loads or subprocess with shell=True}{\Return REJECTED (guardrail)\;}
+$R' \leftarrow$ sandbox copy of $R$ in which $\phi$ is replaced by $\phi'$ through the syntax tree\;
+\If{$\phi'$ uses a name that is not defined in its module}{\Return REJECTED (guardrail)\;}
+\If{$v(\phi') = 0$ by Eq.~(\ref{eq:rescan})}{\Return REJECTED (vulnerability still present)\;}
+$\Delta \leftarrow$ Semgrep findings of $R'$ that were not present in $R$; record $\Delta$\;
+run $T$ on $R'$ with a timeout of 180 s\;
+\If{a test that passed on $R$ fails or errors on $R'$}{\Return REJECTED (tests failed)\;}
+\Return VERIFIED\;
+\end{algorithm}
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/workflow.pdf}
+\caption{Workflow for one finding, from the input repository to the final verdict. Every step is shown as a numbered box and every check as a decision; any failed check leads to a logged rejection.}
+\label{fig:workflow}
+\end{figure}
+
+\subsection{Deployment}
+The backend, the web interface and the monitoring stack are packaged as container images. Docker Compose starts the whole system on one machine, and Kubernetes manifests deploy it to a cluster, with the backend and frontend as separate deployments and the models served by Ollama. The backend exports counters of scans, findings, verdicts and model latency, which Prometheus collects and a Grafana dashboard displays. Both deployments were tested end to end with a scan, a patch and a verified fix.
+
+% =====================================================================
+\section{Experimental Setup}
+
+\textbf{Datasets.} We use two datasets with ten Bandit findings each. D1 is a synthetic benchmark written by our team that contains ten planted vulnerabilities (rules B102, B105, B108, B202, B301, B307, B324, B506, B602 and B608; three high, six medium and one low severity) and 19 pytest regression tests. D2 is the external OWASP PyGoat project \cite{pygoat} at commit 2aa4cc14, a deliberately vulnerable Django application written by other developers. We selected ten findings from its lab modules (rules B602, B324 twice, B307, B506, B301 twice, B608, B113 and B317; three high and seven medium). PyGoat has no tests for this code, so on D2 the regression check only confirms that the patched file parses and that pytest reports no errors; behaviour on D2 is therefore judged mainly by the LLM judges. No data is split because no model is trained.
+
+\textbf{Environment.} All runs used a laptop with an AMD Ryzen~7 5800HS CPU, 15.4~GB RAM and an NVIDIA GeForce RTX 3050 Laptop GPU, running Windows~11, Python~3.12.6, Ollama~0.40.17, FastAPI~0.141.1, Bandit~1.9.4, Semgrep~1.186.0, ChromaDB~1.5.9, sentence-transformers~6.1.0, PyTorch~2.14.1 and pytest~9.1.1. Models were Qwen2.5-Coder 7B \cite{hui2024qwen25coder} and Llama~3.1~8B \cite{dubey2024llama3}, both quantised to 4 bits (Q4\_K\_M).
+
+\textbf{Baselines.} The rule-based fixer applies hand-written templates for common rules (for example \texttt{yaml.safe\_load} or parameterised SQL) and represents a traditional deterministic tool. The plain LLM baseline uses the same model (Llama~3.1~8B) but sends only the finding and the function, with no RAG, source graph, tests or imports, which isolates the value of context. Both baselines pass through the same validation.
+
+\textbf{Metrics.} Patch generated (\%) measures whether any usable function was produced. Valid syntax (\%) checks that it parses as one function. Vulnerability removed (\%) is the security goal. Tests pass (\%) measures preserved behaviour. Verified (\%), the main metric, requires all checks of Eq.~(\ref{eq:verified}). Generation time (s) reflects practicality on a laptop. Judge scores (1--5) capture security, behaviour and code quality that the scanner cannot see. For each seed $j$, the verified rate is
+\begin{equation}
+VR_j=\frac{100}{N}\sum_{i=1}^{N}V(\phi'_{ij}),
+\label{eq:vr}
+\end{equation}
+where $\phi'_{ij}$ is the patch for finding $i$ under seed $j$. We report the mean and the sample standard deviation over the $S=3$ seeds,
+\begin{equation}
+\overline{VR}=\frac{1}{S}\sum_{j=1}^{S}VR_j, \qquad \sigma=\sqrt{\frac{1}{S-1}\sum_{j=1}^{S}\left(VR_j-\overline{VR}\right)^2}.
+\label{eq:meanstd}
+\end{equation}
+
+\textbf{Statistical test.} To check whether differences are larger than chance, we compare two configurations finding by finding: for each finding we count its verified runs out of three, and apply the two-sided Wilcoxon signed-rank test to the ten paired counts.
+
+\textbf{LLM judges.} Every generated patch (279 in total) was rated by GPT-OSS-120B \cite{openai2025gptoss} as the main judge and by Gemini~3.5 Flash as a second judge, both at temperature 0 with the same fixed rubric. Identical patches were scored once and reused. Neither judge is one of the repair models, which avoids a model grading its own output.
+
+\textbf{Parameters.} Table~\ref{tab:params} lists every setting used. Each configuration was run on all ten findings of its dataset with three seeds, giving 30 runs per configuration and 330 runs in total.
+
+\begin{table}[!tb]
+\centering
+\caption{Parameters and Configurations Used in All Experiments}
+\label{tab:params}
+\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{L{5.6cm} L{9.0cm}}
+\toprule
+\textbf{Parameter} & \textbf{Value} \\
+\midrule
+Repair models & Qwen2.5-Coder 7B, Llama 3.1 8B (4-bit, Q4\_K\_M) \\
+Fallback chain (full system) & Qwen2.5-Coder 7B $\rightarrow$ Llama 3.1 8B $\rightarrow$ Qwen2.5 1.5B $\rightarrow$ Phi-3 Mini \\
+Temperature, top-$p$ & 0.2, 0.9 \\
+Repeat penalty (Llama / Qwen) & 1.1 / 1.15 \\
+Max output tokens, context window & 600, 8,192 tokens \\
+Random seeds & 11, 22, 33 (one run per seed) \\
+Embedding model & all-MiniLM-L6-v2 \\
+Chunk size, overlap & 6,400 and 1,200 characters \\
+Retrieved chunks $k$ & 6 (default); 0 and 3 in the ablation \\
+Max RAG context & 6,000 characters \\
+pytest timeout & 180 s \\
+LLM judges, temperature & GPT-OSS-120B (main), Gemini 3.5 Flash (second); 0 \\
+Statistical test & Two-sided Wilcoxon signed-rank, paired by finding \\
+Configurations, total runs & 11 configurations, 330 runs \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Results and Analysis}
+
+\subsection{RQ1: Effect of Context-Aware Generation}
+Table~\ref{tab:d1} and Table~\ref{tab:d2} compare SecurePatch with the baselines on every metric for D1 and D2; each cell gives the mean and standard deviation over three seeds, and the best value in each row is in bold. On the external PyGoat project, SecurePatch with Llama~3.1~8B achieved the highest verified rate, $86.7 \pm 5.8\%$, against $73.3 \pm 5.8\%$ for the plain LLM and $40.0\%$ for the rule-based fixer. It also produced a usable patch in every run; the 100\% test pass rate on D2 should be read with care, because PyGoat has no tests for the patched code. On the synthetic D1 the picture is different: the plain LLM reached $80.0\%$ and SecurePatch with Llama $76.7 \pm 5.8\%$, a difference smaller than one standard deviation. Both LLM configurations clearly beat the rule-based fixer, which can only handle the rule types it has templates for.
+
+\begin{table}[!tb]
+\centering
+\caption{Results on D1 (Synthetic Benchmark), Mean $\pm$ Standard Deviation over Three Seeds}
+\label{tab:d1}
+\small
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{L{4.3cm} C{2.45cm} C{2.45cm} C{2.45cm} C{2.45cm}}
+\toprule
+\textbf{Metric} & \textbf{SecurePatch (Qwen2.5-Coder 7B)} & \textbf{SecurePatch (Llama 3.1 8B)} & \textbf{Plain LLM (Llama 3.1 8B)} & \textbf{Rule-based fixer} \\
+\midrule
+Patch generated (\%) & 83.3 $\pm$ 5.8 & 93.3 $\pm$ 5.8 & \textbf{96.7 $\pm$ 5.8} & 50.0 $\pm$ 0.0 \\
+Valid syntax (\%) & 83.3 $\pm$ 5.8 & 93.3 $\pm$ 5.8 & \textbf{96.7 $\pm$ 5.8} & 50.0 $\pm$ 0.0 \\
+Vulnerability removed (\%) & 73.3 $\pm$ 5.8 & 76.7 $\pm$ 5.8 & \textbf{80.0 $\pm$ 0.0} & 50.0 $\pm$ 0.0 \\
+Tests pass (\%) & 83.3 $\pm$ 5.8 & \textbf{93.3 $\pm$ 5.8} & \textbf{93.3 $\pm$ 5.8} & 50.0 $\pm$ 0.0 \\
+\textbf{Verified (\%)} & 73.3 $\pm$ 5.8 & 76.7 $\pm$ 5.8 & \textbf{80.0 $\pm$ 0.0} & 50.0 $\pm$ 0.0 \\
+Generation time (s), lower is better & 21.4 $\pm$ 2.3 & 25.4 $\pm$ 6.6 & 6.7 $\pm$ 1.4 & \textbf{0.0 $\pm$ 0.0} \\
+Judge security (1--5) & 4.16 $\pm$ 0.06 & 4.11 $\pm$ 0.11 & 4.02 $\pm$ 0.31 & \textbf{4.40 $\pm$ 0.00} \\
+Judge behaviour (1--5) & 3.25 $\pm$ 0.13 & \textbf{3.37 $\pm$ 0.24} & 2.89 $\pm$ 0.18 & 2.60 $\pm$ 0.00 \\
+Judge quality (1--5) & \textbf{4.69 $\pm$ 0.11} & 4.12 $\pm$ 0.28 & 4.10 $\pm$ 0.17 & 4.00 $\pm$ 0.00 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!tb]
+\centering
+\caption{Results on D2 (OWASP PyGoat), Mean $\pm$ Standard Deviation over Three Seeds}
+\label{tab:d2}
+\small
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{L{4.8cm} C{2.9cm} C{2.9cm} C{2.9cm}}
+\toprule
+\textbf{Metric} & \textbf{SecurePatch (Llama 3.1 8B)} & \textbf{Plain LLM (Llama 3.1 8B)} & \textbf{Rule-based fixer} \\
+\midrule
+Patch generated (\%) & \textbf{100.0 $\pm$ 0.0} & 93.3 $\pm$ 5.8 & 40.0 $\pm$ 0.0 \\
+Valid syntax (\%) & \textbf{100.0 $\pm$ 0.0} & 93.3 $\pm$ 5.8 & 40.0 $\pm$ 0.0 \\
+Vulnerability removed (\%) & \textbf{86.7 $\pm$ 5.8} & 73.3 $\pm$ 5.8 & 40.0 $\pm$ 0.0 \\
+Tests pass (\%) & \textbf{100.0 $\pm$ 0.0} & 86.7 $\pm$ 5.8 & 40.0 $\pm$ 0.0 \\
+\textbf{Verified (\%)} & \textbf{86.7 $\pm$ 5.8} & 73.3 $\pm$ 5.8 & 40.0 $\pm$ 0.0 \\
+Generation time (s), lower is better & 52.9 $\pm$ 9.3 & 23.5 $\pm$ 1.2 & \textbf{0.0 $\pm$ 0.0} \\
+Judge security (1--5) & \textbf{3.67 $\pm$ 0.35} & 3.47 $\pm$ 0.15 & 3.50 $\pm$ 0.00 \\
+Judge behaviour (1--5) & 2.83 $\pm$ 0.06 & \textbf{2.90 $\pm$ 0.27} & 2.50 $\pm$ 0.00 \\
+Judge quality (1--5) & 2.63 $\pm$ 0.06 & 3.01 $\pm$ 0.29 & \textbf{3.75 $\pm$ 0.00} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:main} summarises the verified rate of each method on both datasets. As shown in the figure, context helped on real code and not on synthetic code. The functions in D1 are short and self-contained, so the finding and the function alone contain everything the model needs, and extra context only adds text for a small model to process. In PyGoat, the vulnerable functions are Django views that depend on request objects, templates and helpers defined elsewhere, and without this context the plain LLM more often produced patches that were blocked by the guardrails or that left the unsafe call in place (eight of its 30 runs on D2, against four for the full pipeline).
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/verified_main.pdf}
+\caption{Verified fix rate of each method on D1 (plain bars) and D2 (hatched bars), mean $\pm$ standard deviation over three seeds. Qwen2.5-Coder was evaluated on D1 only.}
+\label{fig:main}
+\end{figure}
+
+\textbf{Statistical significance.} Table~\ref{tab:stats} reports the paired comparison per finding. On D2, SecurePatch won on two findings against the plain LLM and lost on none, and against the version without RAG it won on three and lost on one, but with only ten findings these differences are not significant ($p = 0.50$). The clearest difference is against the rule-based fixer on D2, with five wins, no losses and $p = 0.06$. The results therefore show a consistent direction rather than a proven effect, and a larger set of findings is needed to confirm the benefit of context.
+
+\begin{table}[!tb]
+\centering
+\caption{Paired Comparison per Finding (Verified Runs out of Three; Two-Sided Wilcoxon Signed-Rank Test)}
+\label{tab:stats}
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{L{6.6cm} C{2.6cm} C{2.6cm} C{1.6cm}}
+\toprule
+\textbf{Comparison} & \textbf{Wins / losses / ties} & \textbf{Verified runs (of 30)} & \textbf{$p$-value} \\
+\midrule
+D2: SecurePatch vs plain LLM & 2 / 0 / 8 & 26 vs 22 & 0.50 \\
+D2: SecurePatch vs without RAG & 3 / 1 / 6 & 26 vs 23 & 0.50 \\
+D2: SecurePatch vs rule-based fixer & 5 / 0 / 5 & 26 vs 12 & 0.06 \\
+D1: SecurePatch (Llama) vs plain LLM & 0 / 1 / 9 & 23 vs 24 & 1.00 \\
+D1: SecurePatch (Llama) vs rule-based fixer & 4 / 0 / 6 & 23 vs 15 & 0.13 \\
+D1: Fallback chain vs Qwen alone & 2 / 0 / 8 & 24 vs 22 & 0.50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Ablation of context components.} Fig.~\ref{fig:ablation} removes the context step by step. On D2, removing only RAG lowered the verified rate from $86.7\%$ to $76.7 \pm 15.3\%$, and removing all context lowered it further to $73.3\%$. On D1, the version without RAG was the best of all configurations ($83.3 \pm 5.8\%$). The large standard deviation without RAG on D2 shows that, without retrieved examples of how the project is written, results depend much more on the random seed. The ablation therefore suggests that RAG is useful for unfamiliar, real-world code and unnecessary for small isolated examples.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.8\linewidth]{figures/ablation_context.pdf}
+\caption{Ablation of the context components with Llama~3.1~8B: full pipeline, pipeline without RAG, and plain prompt without any context, on both datasets.}
+\label{fig:ablation}
+\end{figure}
+
+\textbf{Number of retrieved chunks.} Fig.~\ref{fig:topk} shows the trend over $k \in \{0, 3, 6\}$ on D1. The verified rate stays between 73\% and 83\%, while generation time grows from 7.1~s to 25.4~s because the prompt becomes longer. On short synthetic functions more retrieval therefore costs time without improving results, which matches the ablation above. The fallback chain, in contrast, raised the Qwen result on D1 from $73.3\%$ to $80.0 \pm 10.0\%$, because runs in which Qwen produced no usable function were completed by the next model.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/topk_trend.pdf}
+\caption{Effect of the number of retrieved RAG chunks $k$ on the verified rate (left axis) and on generation time per patch (right axis), Llama~3.1~8B on D1.}
+\label{fig:topk}
+\end{figure}
+
+\subsection{RQ2: Value of Multi-Stage Validation}
+Table~\ref{tab:rescan} reports a second ablation in which the security re-scan is removed and a patch is accepted whenever it is valid and the tests pass. Under this weaker rule, 10.0--16.7\% of all runs would have been accepted even though the vulnerability was still present. For example, with Llama on D1 the acceptance rate would rise from $76.7\%$ to $93.3\%$, and every extra patch would be insecure. Tests alone check behaviour, not security, so the re-scan is the component that makes a ``fix'' trustworthy.
+
+\begin{table}[!tb]
+\centering
+\caption{Ablation: Removing the Security Re-Scan from Validation (Mean $\pm$ Standard Deviation)}
+\label{tab:rescan}
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{L{5.8cm} C{2.8cm} C{2.8cm} C{2.8cm}}
+\toprule
+\textbf{Configuration} & \textbf{Accepted without re-scan (\%)} & \textbf{Verified with re-scan (\%)} & \textbf{Insecure patches accepted (\%)} \\
+\midrule
+SecurePatch, Qwen2.5-Coder 7B (D1) & 83.3 $\pm$ 5.8 & 73.3 $\pm$ 5.8 & 10.0 $\pm$ 0.0 \\
+SecurePatch, Llama 3.1 8B (D1) & 93.3 $\pm$ 5.8 & 76.7 $\pm$ 5.8 & 16.7 $\pm$ 5.8 \\
+SecurePatch, fallback chain (D1) & 93.3 $\pm$ 5.8 & 80.0 $\pm$ 10.0 & 13.3 $\pm$ 5.8 \\
+SecurePatch, Llama 3.1 8B (D2) & 100.0 $\pm$ 0.0 & 86.7 $\pm$ 5.8 & 13.3 $\pm$ 5.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Error analysis.} Fig.~\ref{fig:errors} breaks down the outcome of all 330 runs. The most common failure of the LLM configurations was a patch that still contained the vulnerability, followed by outputs blocked by the guardrails; no run was rejected only because it broke the regression tests. Per rule, the hardest findings were B102 (\texttt{exec}), B202 (unsafe \texttt{tarfile} extraction) and B301 (\texttt{pickle}), where a secure fix requires changing the data format or adding path checks rather than replacing one call. Several models replaced \texttt{pickle} with the \texttt{dill} library, which is equally unsafe; the re-scan rejected these patches, and Semgrep independently flagged them. The rule-based fixer never produced a wrong patch, but it had no template for half of the findings on D1 and 60\% on D2.
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.92\linewidth]{figures/error_analysis.pdf}
+\caption{Outcome of every run per configuration (30 runs each), grouped by the reason for rejection.}
+\label{fig:errors}
+\end{figure}
+
+\textbf{Independent checks.} Table~\ref{tab:agree} summarises the two independent checks of the automatic verdicts. Semgrep found no new issue in any verified patch, and the verified patches removed 73--80\% of the Semgrep findings that existed before (Semgrep has no rule for some Bandit checks, such as hard-coded passwords, so this is a lower bound). Fig.~\ref{fig:judge} shows the main judge's scores grouped by the automatic verdict: verified patches received a mean security score of 4.39 out of 5, and patches rejected because the vulnerability remained received 1.29. The two judges agreed within one point on 87.8\% of security scores (Pearson $r=0.77$), but only on 65.9\% of behaviour scores ($r=0.50$). The judges also revealed that some plain and no-RAG fixes for B102 removed \texttt{exec} entirely, which satisfies the scanner but breaks the function's purpose (security 5, behaviour 1); this explains part of their advantage on D1.
+
+\begin{table}[!tb]
+\centering
+\caption{Agreement of Independent Checks with the Automatic Verdicts}
+\label{tab:agree}
+\small
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{L{9.6cm} C{4.2cm}}
+\toprule
+\textbf{Check} & \textbf{Result} \\
+\midrule
+Verified patches with a new Semgrep finding & 0 of 238 \\
+Semgrep findings removed by verified patches & 73--80\% per configuration \\
+Main judge security score: verified / vulnerability still present & 4.39 / 1.29 \\
+Inter-judge agreement on security (within $\pm 1$ / Pearson $r$) & 87.8\% / 0.77 \\
+Inter-judge agreement on quality (within $\pm 1$ / Pearson $r$) & 82.1\% / 0.74 \\
+Inter-judge agreement on behaviour (within $\pm 1$ / Pearson $r$) & 65.9\% / 0.50 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=0.72\linewidth]{figures/judge_vs_sast.pdf}
+\caption{Mean scores of the main LLM judge (GPT-OSS-120B) for security, behaviour and quality, grouped by the automatic verdict of SecurePatch.}
+\label{fig:judge}
+\end{figure}
+
+% =====================================================================
+\section{Discussion}
+The results suggest that the main value of SecurePatch lies less in the generator than in the checks around it. Small local models can propose correct fixes for most common Python weaknesses, but in 10--17\% of runs they also propose convincing patches that leave the vulnerability in place, and a developer reviewing many findings could easily accept them. Accepting a patch only when a scanner, the tests and the guardrails agree turns an unreliable generator into a tool whose positive answers can be trusted, at the cost of rejecting some correct fixes. The guardrails matter for the same reason: they stopped dangerous replacements such as \texttt{dill} or new \texttt{eval} calls before they reached the code.
+
+Context helped where it was needed. On PyGoat, where functions depend on the rest of a web application, retrieved code and callers raised the verified rate by 10--13 percentage points and made it more stable across seeds, although this gain is not yet statistically significant. On short synthetic examples, the same context slowed generation and slightly distracted the model. In practice, retrieval could be enabled adaptively, for example only when the function calls code defined in other modules.
+
+\textbf{Limitations.} Each dataset contains only ten findings, so one finding changes a rate by 10 points, and none of the differences between the LLM variants reaches statistical significance. D1 was written by the authors, and PyGoat has no tests for its lab code, so behaviour preservation on D2 is checked only weakly. All runs used one laptop and two small model families.
+
+\textbf{Threats to validity.} Bandit is both the source of the findings and the main security check, which could favour patches that merely avoid its patterns; we reduced this risk with Semgrep and two LLM judges, but the judges themselves disagree on behaviour scores and may share biases \cite{zheng2023judge}. Results may differ for other projects, languages or larger models. Implementation errors were reduced by unit tests and by logging every run, patch and verdict.
+
+\textbf{Ethics.} SecurePatch only repairs code in repositories the user provides and runs locally, so no source code leaves the machine; only the LLM-judge step sent generated patches of public benchmark code to external services.
+
+% =====================================================================
+\section{Conclusion and Future Work}
+This paper presented SecurePatch, a pipeline that repairs Python SAST findings with small local LLMs and accepts a patch only when guardrails, a function-scoped security re-scan and regression tests all agree. For RQ1, context-aware generation reached the highest verified rate on the external OWASP PyGoat project, $86.7 \pm 5.8\%$ against $73.3\%$ for the plain LLM and $40.0\%$ for the rule-based fixer, but brought no gain on short synthetic functions, and the difference between the LLM variants is not yet statistically significant. For RQ2, multi-stage validation was essential: without the security re-scan, 10--17\% of runs would have accepted insecure patches, and both a second SAST tool and two LLM judges agreed with the automatic verdicts on security. Overall, the work shows that trustworthy vulnerability repair is possible on an ordinary laptop when generation is combined with strict, independent validation. The system is open source and can be deployed with Docker Compose or Kubernetes, so the same checks can run inside a team's existing build pipeline.
+
+Future work will follow three directions. First, we will evaluate SecurePatch on larger real-world vulnerability datasets with developer-written tests, so that behaviour preservation and statistical significance can be measured more strongly. Second, we will make retrieval adaptive, using RAG only when the vulnerable function depends on code in other modules. Third, we will feed validation failures back to the model for a second attempt, so that rejected patches can be repaired instead of discarded.
+
+% =====================================================================
+\section*{Code Availability}
+The source code, experiment scripts, raw results and figure scripts are available at \url{https://github.com/Muskan907/SecurePatch}.
+
+\section*{AI-Use Declaration}
+% EDIT THIS so that it describes your actual use of AI tools honestly.
+The authors used an AI coding assistant (Claude, Anthropic) for help with implementation, experiment scripts, figure generation and language editing of drafts; all text was reviewed and rewritten by the authors, who take full responsibility for the content. Two LLMs (GPT-OSS-120B and Gemini 3.5 Flash) were used as research instruments to score generated patches, and local LLMs (Qwen2.5-Coder, Llama 3.1) are part of the evaluated system.
+
+\section*{Contribution Statement}
+\noindent\textbf{Muskan Patni:} conceived and designed SecurePatch; implemented the complete system (FastAPI backend, React web interface, Bandit and Semgrep scanning, source graph, RAG pipeline, prompt builder, local LLM integration with the fallback chain, guardrails, sandbox patching and validation); built the datasets and test suites; designed and ran all 330 experiments, the LLM-judge evaluation and the statistical analysis; produced every figure and table; containerised and deployed the system with Docker Compose and Kubernetes, with Prometheus and Grafana monitoring and CI/CD pipelines; and wrote this paper.\\
+\textbf{Name2:} [describe this member's actual contribution].\\
+\textbf{Name3:} [describe this member's actual contribution].
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
